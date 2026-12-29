@@ -1,4 +1,5 @@
 __pycache__/
 *.pyc
 *.log
-api-src/.trae-context/
+api-src/
+.trae-context/
