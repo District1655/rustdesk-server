@@ -1,0 +1,26 @@
+# 端口映射按需修改：本仓库默认使用 21115-21117 标准端口
+services:
+  rustdesk-server:
+    image: ghcr.io/district1655/rustdesk-server:latest
+    container_name: rustdesk-server
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - ENCRYPTED_ONLY=1
+      - MUST_LOGIN=1
+      - HBBS_PORT=${RUSTDESK_PORT_HBBS:-21116}
+      - HBBR_PORT=${RUSTDESK_PORT_HBBR:-21117}
+      - RUSTDESK_API_APP_WEB_CLIENT=0
+      - RUSTDESK_API_ADMIN_RESTRICT_PRIVATE=true
+      - RUSTDESK_API_RUSTDESK_ID_SERVER=${RUSTDESK_HOST_ADDR}:${RUSTDESK_PORT_HBBS:-21116}
+      - RUSTDESK_API_RUSTDESK_RELAY_SERVER=${RUSTDESK_HOST_ADDR}:${RUSTDESK_PORT_HBBR:-21117}
+      - RUSTDESK_API_RUSTDESK_API_SERVER=http://${RUSTDESK_HOST_ADDR}:${RUSTDESK_PORT_API:-21114}
+      - RUSTDESK_API_KEY_FILE=/data/id_ed25519.pub
+      - RUSTDESK_API_JWT_KEY=${RUSTDESK_JWT_KEY}
+      - RELAY=${RUSTDESK_HOST_ADDR}:${RUSTDESK_PORT_HBBR:-21117}
+      - RUST_LOG=info
+    volumes:
+      - ./server:/data
+      - ./api:/app/data
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+    restart: always

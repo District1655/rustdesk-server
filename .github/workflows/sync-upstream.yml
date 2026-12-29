@@ -1,0 +1,152 @@
+name: Weekly upstream sync (rustdesk/rustdesk-server)
+
+# 每 7 天检查一次官方上游 rustdesk/rustdesk-server master：
+# 1. 有更新时，在临时目录拉取新源码并自动应用 patches/rustdesk-server-custom.patch；
+# 2. 校验 IPv6 P2P / MUST_LOGIN+JWT 等定制标记，并做一次 Docker 构建 + 冒烟测试；
+# 3. 全部通过才更新 UPSTREAM_SHA、push 新标签并触发 build.yml（镜像 latest + Release）；
+# 4. 任意环节失败：不改仓库、不更新镜像，创建 Issue；配置了 SMTP secrets 时同时发邮件通知，手动适配补丁后再推送。
+
+on:
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/district1655/rustdesk-server
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Checkout rustdesk-api source (for dry build)
+        uses: actions/checkout@v4
+        with:
+          repository: District1655/rustdesk-api
+          ref: master
+          path: api-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check upstream latest
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/upstream
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/rustdesk/rustdesk-server.git /tmp/upstream
+          NEW_SHA=$(git -C /tmp/upstream rev-parse HEAD)
+          CUR_SHA=$(tr -d '\r\n' < UPSTREAM_SHA)
+          VER=$(grep -m1 '^version = "' /tmp/upstream/Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          echo "new_sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "current=$CUR_SHA"
+          echo "latest=$NEW_SHA (version $VER)"
+          if [ "$NEW_SHA" = "$CUR_SHA" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already on latest upstream $NEW_SHA"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply custom patch and verify source
+        if: steps.check.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C /tmp/upstream apply --verbose "$GITHUB_WORKSPACE/patches/rustdesk-server-custom.patch"
+          python3 "$GITHUB_WORKSPACE/scripts/verify_server.py" --source /tmp/upstream --repo "$GITHUB_WORKSPACE"
+
+      - name: Dry-run Docker build and smoke test
+        if: steps.check.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_SHA=$(git -C api-src rev-parse HEAD)
+          docker build --pull \
+            --build-arg UPSTREAM_SHA="${{ steps.check.outputs.new_sha }}" \
+            --build-arg API_SHA="$API_SHA" \
+            -t rustdesk-server-verify .
+          docker run --rm --entrypoint /usr/bin/hbbs rustdesk-server-verify --help | tee /tmp/hbbs-help.txt >/dev/null
+          grep -q -- '--must-login' /tmp/hbbs-help.txt
+          docker run --rm --entrypoint /usr/bin/hbbr rustdesk-server-verify --help >/dev/null
+          docker run --rm --entrypoint /bin/sh rustdesk-server-verify -c \
+            'grep -q "token-expire: 0s" /app/conf/config.yaml && test -x /usr/bin/hbbs && test -x /usr/bin/hbbr && test -x /app/apimain'
+
+      - name: Commit pin, tag and dispatch build
+        id: publish
+        if: steps.check.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "ldesk-sync-bot"
+          git config user.email "ldesk-sync-bot@users.noreply.github.com"
+          echo "${{ steps.check.outputs.new_sha }}" > UPSTREAM_SHA
+          python3 scripts/verify_server.py --repo .
+          git add UPSTREAM_SHA
+          git diff --cached --quiet || git commit -m "chore: sync rustdesk/rustdesk-server to ${{ steps.check.outputs.new_sha }}"
+          DATE=$(date -u +%Y%m%d)
+          SHORT="${{ steps.check.outputs.new_sha }}"
+          SHORT=${SHORT:0:7}
+          TAG="v${DATE}-${SHORT}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG="${TAG}-${GITHUB_RUN_NUMBER}"
+          fi
+          git tag -a "$TAG" -m "rustdesk-server ${{ steps.check.outputs.ver }} (upstream ${{ steps.check.outputs.new_sha }})"
+          git push origin HEAD:master
+          git push origin "refs/tags/${TAG}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          gh workflow run build.yml --repo "${{ github.repository }}" --ref "$TAG"
+          echo "Dispatched build.yml for tag $TAG"
+
+      - name: Send failure email
+        if: failure() && env.SMTP_HOST != ''
+        continue-on-error: true
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_HOST }}
+          server_port: ${{ secrets.SMTP_PORT || '465' }}
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: ${{ secrets.SMTP_USERNAME }}
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          subject: "[rustdesk-server] 上游自动同步失败，需手动适配"
+          body: |
+            rustdesk/rustdesk-server 有新提交，但自动打补丁/校验/构建失败，本次没有更新镜像，需要手动适配：
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            上游版本: ${{ steps.check.outputs.ver }}
+            上游 SHA: ${{ steps.check.outputs.new_sha }}
+            处理方式见仓库 README：更新 patches/rustdesk-server-custom.patch 与 UPSTREAM_SHA。
+
+      - name: Open failure issue
+        if: failure()
+        uses: actions/github-script@v7
+        env:
+          UPSTREAM_VER: ${{ steps.check.outputs.ver }}
+          UPSTREAM_NEW_SHA: ${{ steps.check.outputs.new_sha }}
+        with:
+          script: |
+            const title = `上游自动同步失败，需手动适配 (${new Date().toISOString().slice(0,10)})`;
+            const body = `每周同步 rustdesk/rustdesk-server 时失败，本次未更新 UPSTREAM_SHA 与镜像。\n\n- 工作流: ${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}\n- 上游版本: ${process.env.UPSTREAM_VER || '未知'}\n- 上游 SHA: ${process.env.UPSTREAM_NEW_SHA || '未知'}\n\n排查方向：上游改动导致补丁无法应用、校验不通过或 Docker 构建/冒烟失败。更新 \`patches/rustdesk-server-custom.patch\` 和 \`UPSTREAM_SHA\` 后 push 即可。`;
+            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body });

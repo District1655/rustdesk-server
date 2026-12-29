@@ -1,0 +1,157 @@
+name: Build and release server image
+
+# 触发方式：
+# - push master：构建并推送 ghcr.io/district1655/rustdesk-server:latest
+# - push 标签 v*：构建镜像并创建 GitHub Release（附带 hbbs/hbbr/apimain 二进制与镜像信息）
+# - workflow_dispatch：手动构建
+# - 每周同步工作流在验证上游更新后也会以新标签触发本工作流
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-server-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/district1655/rustdesk-server
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+    steps:
+      - name: Checkout server build repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout rustdesk-api source
+        uses: actions/checkout@v4
+        with:
+          repository: District1655/rustdesk-api
+          ref: master
+          path: api-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve build versions
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "upstream_sha=$(tr -d '\r\n' < UPSTREAM_SHA)" >> "$GITHUB_OUTPUT"
+          echo "api_sha=$(git -C api-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short,prefix=sha-
+            type=ref,event=tag
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.versions.outputs.upstream_sha }}
+            org.opencontainers.image.description=RustDesk server hbbs/hbbr (official source + IPv6 P2P + MUST_LOGIN/JWT) and API with permanent login
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          pull: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            UPSTREAM_SHA=${{ steps.versions.outputs.upstream_sha }}
+            API_SHA=${{ steps.versions.outputs.api_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract release artifacts
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker pull "${IMAGE_NAME}:${GITHUB_REF_NAME}"
+          docker create --name rds-release "${IMAGE_NAME}:${GITHUB_REF_NAME}"
+          docker cp rds-release:/usr/bin/hbbs dist/hbbs
+          docker cp rds-release:/usr/bin/hbbr dist/hbbr
+          docker cp rds-release:/app/apimain dist/apimain
+          docker rm rds-release
+          chmod 755 dist/hbbs dist/hbbr dist/apimain
+          (cd dist && sha256sum hbbs hbbr apimain > SHA256SUMS)
+          {
+            echo "image=${IMAGE_NAME}:${GITHUB_REF_NAME}"
+            echo "digest=${{ steps.build.outputs.digest }}"
+            echo "upstream_sha=${{ steps.versions.outputs.upstream_sha }}"
+            echo "api_sha=${{ steps.versions.outputs.api_sha }}"
+          } > dist/image-info.txt
+          tar -czf dist/rustdesk-server-binaries-amd64.tar.gz -C dist hbbs hbbr apimain
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/hbbs
+            dist/hbbr
+            dist/apimain
+            dist/SHA256SUMS
+            dist/image-info.txt
+            dist/rustdesk-server-binaries-amd64.tar.gz
+
+      - name: Send failure email
+        if: failure() && env.SMTP_HOST != ''
+        continue-on-error: true
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_HOST }}
+          server_port: ${{ secrets.SMTP_PORT || '465' }}
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: ${{ secrets.SMTP_USERNAME }}
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          subject: "[rustdesk-server] 镜像构建失败"
+          body: |
+            镜像构建/发布失败，需要手动查看：
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            触发引用: ${{ github.ref }}
+            上游 SHA: ${{ steps.versions.outputs.upstream_sha }}
+
+      - name: Open failure issue
+        if: failure()
+        uses: actions/github-script@v7
+        env:
+          UPSTREAM_SHA: ${{ steps.versions.outputs.upstream_sha }}
+        with:
+          script: |
+            const title = `镜像构建失败，需要手动处理 (${new Date().toISOString().slice(0,10)})`;
+            const body = `工作流运行失败：${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}\n\n- 触发引用: \`${process.env.GITHUB_REF}\`\n- 上游 SHA: \`${process.env.UPSTREAM_SHA || '未解析'}\`\n\n请查看日志；修复后重新运行 \`Build and release server image\` 或 push 新提交。`;
+            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body });

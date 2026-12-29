@@ -1,0 +1,6 @@
+.git
+.github
+api-src
+target
+README.md
+docker-compose.example.yml

@@ -1,0 +1,179 @@
+﻿diff --git a/src/jwt.rs b/src/jwt.rs
+new file mode 100644
+index 0000000..f1f8fd0
+--- /dev/null
++++ b/src/jwt.rs
+@@ -0,0 +1,46 @@
++use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
++use once_cell::sync::Lazy;
++use serde::{Deserialize, Serialize};
++use std::env;
++
++pub static SECRET: Lazy<String> =
++    Lazy::new(|| env::var("RUSTDESK_API_JWT_KEY").unwrap_or_default());
++
++#[derive(Debug, Serialize, Deserialize)]
++pub struct Claims {
++    user_id: u32,
++    exp: usize,
++}
++
++pub fn generate_token(user_id: u32, exp: i64) -> Result<String, String> {
++    let claims = Claims {
++        user_id,
++        exp: (chrono::Utc::now() + chrono::Duration::seconds(exp)).timestamp() as usize,
++    };
++    encode(
++        &Header::default(),
++        &claims,
++        &EncodingKey::from_secret(SECRET.as_ref()),
++    )
++    .map_err(|e| e.to_string())
++}
++
++pub fn verify_token(token: &str) -> Result<Claims, String> {
++    let validation = Validation::new(Algorithm::HS256);
++    let decoded = decode::<Claims>(
++        token,
++        &DecodingKey::from_secret(SECRET.as_ref()),
++        &validation,
++    );
++    match decoded {
++        Ok(token_data) => {
++            let now = chrono::Utc::now().timestamp() as usize;
++            if token_data.claims.exp > now {
++                Ok(token_data.claims)
++            } else {
++                Err("Token status invalid or expired".to_string())
++            }
++        }
++        Err(_) => Err("Invalid token".to_string()),
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 8da29a2..fe4663e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,3 +4,4 @@ pub mod common;
+ mod database;
+ mod peer;
+ mod version;
++pub mod jwt;
+diff --git a/src/main.rs b/src/main.rs
+index d422c3c..f72b26a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -23,7 +23,8 @@ fn main() -> ResultType<()> {
+         -r, --relay-servers=[HOST] 'Sets the default relay servers, separated by comma'
+         -M, --rmem=[NUMBER(default={RMEM})] 'Sets UDP recv buffer size, set system rmem_max first, e.g., sudo sysctl -w net.core.rmem_max=52428800. vi /etc/sysctl.conf, net.core.rmem_max=52428800, sudo sysctl –p'
+         , --mask=[MASK] '[DEPRECATED] Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
+-        -k, --key=[KEY] 'Only allow the client with the same key'",
++        -k, --key=[KEY] 'Only allow the client with the same key'
++        , --must-login=[Y|N] 'Only allow the client with login'",
+     );
+     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
+     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 9555bed..515e319 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -30,6 +30,7 @@ use hbb_common::{
+     udp::FramedSocket,
+     AddrMangle, ResultType,
+ };
++use crate::jwt;
+ use ipnetwork::Ipv4Network;
+ use sodiumoxide::crypto::sign;
+ use std::{
+@@ -60,6 +61,7 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
+ type RelayServers = Vec<String>;
+ const CHECK_RELAY_TIMEOUT: u64 = 3_000;
+ static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
++static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
+ const MAX_RELAY_UUID_LEN: usize = 128;
+ 
+ // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
+@@ -251,6 +253,24 @@ impl RendezvousServer {
+                 "N"
+             }
+         );
++        let must_login = get_arg("must-login");
++        if must_login.to_uppercase() == "Y"
++            || (must_login.is_empty()
++                && std::env::var("MUST_LOGIN")
++                    .unwrap_or_default()
++                    .to_uppercase()
++                    == "Y")
++        {
++            MUST_LOGIN.store(true, Ordering::SeqCst);
++        }
++        log::info!(
++            "MUST_LOGIN={}",
++            if MUST_LOGIN.load(Ordering::SeqCst) {
++                "Y"
++            } else {
++                "N"
++            }
++        );
+         if test_addr.to_lowercase() != "no" {
+             let test_addr = if test_addr.is_empty() {
+                 listener.local_addr()?
+@@ -738,6 +758,7 @@ impl RendezvousServer {
+         let mut msg_out = RendezvousMessage::new();
+         let mut p = PunchHoleResponse {
+             socket_addr: AddrMangle::encode(addr).into(),
++            socket_addr_v6: phs.socket_addr_v6.clone(),
+             pk: self.get_pk(&phs.version, phs.id).await,
+             relay_server: phs.relay_server.clone(),
+             ..Default::default()
+@@ -772,6 +793,7 @@ impl RendezvousServer {
+         let mut msg_out = RendezvousMessage::new();
+         let mut p = PunchHoleResponse {
+             socket_addr: la.local_addr.clone(),
++            socket_addr_v6: la.socket_addr_v6.clone(),
+             pk: self.get_pk(&la.version, la.id).await,
+             relay_server: la.relay_server,
+             ..Default::default()
+@@ -804,6 +826,26 @@ impl RendezvousServer {
+             });
+             return Ok((msg_out, None));
+         }
++        // if secret is not empty check token by jwt
++        if MUST_LOGIN.load(Ordering::SeqCst) {
++            if ph.token.is_empty() {
++                let mut msg_out = RendezvousMessage::new();
++                msg_out.set_punch_hole_response(PunchHoleResponse {
++                    other_failure: String::from("Connection failed, please login!"),
++                    ..Default::default()
++                });
++                return Ok((msg_out, None));
++            } else if !jwt::SECRET.is_empty()
++                && jwt::verify_token(ph.token.as_str()).is_err()
++            {
++                let mut msg_out = RendezvousMessage::new();
++                msg_out.set_punch_hole_response(PunchHoleResponse {
++                    other_failure: String::from("Token error, please log out and log back in!"),
++                    ..Default::default()
++                });
++                return Ok((msg_out, None));
++            }
++        }
+         let id = ph.id;
+         // punch hole request from A, relay to B,
+         // check if in same intranet first,
+@@ -862,6 +904,7 @@ impl RendezvousServer {
+                 msg_out.set_fetch_local_addr(FetchLocalAddr {
+                     socket_addr,
+                     relay_server,
++                    socket_addr_v6: ph.socket_addr_v6.clone(),
+                     ..Default::default()
+                 });
+             } else {
+@@ -875,6 +918,7 @@ impl RendezvousServer {
+                     socket_addr,
+                     nat_type: ph.nat_type,
+                     relay_server,
++                    socket_addr_v6: ph.socket_addr_v6.clone(),
+                     ..Default::default()
+                 });
+             }
