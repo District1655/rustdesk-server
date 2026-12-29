@@ -77,6 +77,9 @@ def check_source(source: pathlib.Path, patch: pathlib.Path):
                 "rendezvous_server.rs 校验登录状态")
     ok &= check("Token error, please log out and log back in!" in rds,
                 "rendezvous_server.rs 校验 JWT 错误提示")
+    ok &= check("} else if jwt::SECRET.is_empty()" in rds
+                and "|| jwt::verify_token(ph.token.as_str()).is_err()" in rds,
+                "MUST_LOGIN 在 JWT 密钥为空时拒绝连接（fail-closed）")
 
     # Secure TCP / KeyExchange（官方 PR #744）：已登录的 RustDesk 1.5 客户端需要
     ok &= check("tcp::{Encrypt, FramedStream}" in rds, "rendezvous_server.rs 引入 Encrypt（安全 TCP 握手）")

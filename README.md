@@ -29,7 +29,7 @@ services:
 构建时拉取 `UPSTREAM_SHA` 固定的官方 `rustdesk/rustdesk-server` 提交，并自动应用 [`patches/rustdesk-server-custom.patch`](patches/rustdesk-server-custom.patch)：
 
 1. **IPv6 P2P 直连修复**：转发 `PunchHoleRequest`、`PunchHole`、`PunchHoleResponse`、`FetchLocalAddr` 中的 `socket_addr_v6`，让双方都具备 IPv6 的客户端能直接打洞，而不是退回中继。
-2. **MUST_LOGIN / JWT 校验**：新增 `--must-login` 开关（兼容 `MUST_LOGIN=1` 环境变量）和 `src/jwt.rs`，使用 `RUSTDESK_API_JWT_KEY` 校验登录 token，配合 `District1655/rustdesk-api` 实现必须登录才能连接。
+2. **MUST_LOGIN / JWT 校验**：新增 `--must-login` 开关（兼容 `MUST_LOGIN=1` 环境变量）和 `src/jwt.rs`，使用 `RUSTDESK_API_JWT_KEY` 校验登录 token，配合 `District1655/rustdesk-api` 实现必须登录才能连接；若开启 `MUST_LOGIN` 但 JWT 密钥为空，会拒绝所有带 token 的连接（fail-closed），不会误放行。
 3. **Secure TCP / KeyExchange（关键）**：官方服务端 master 目前还没有实现 `KeyExchange` 安全握手，而 RustDesk 1.5+ 已登录客户端会先等待服务端下发签名临时公钥；缺失时会卡约 18 秒后报 `Failed to secure tcp: deadline has elapsed`，表现为全部设备连不上。本仓库合入了官方 PR [#744](https://github.com/rustdesk/rustdesk-server/pull/744) 的核心逻辑（原 TCP 连接上 `hbbs` 主动发送签名 `KeyExchange`，校验客户端应答后启用 `Encrypt` 会话加密，兼容不支持握手的旧客户端），保证已登录客户端可用。
 
 运行时镜像底座沿用 `lejianwen/rustdesk-server-s6` 提供 s6-overlay 与 `/app` 资源目录，但 `hbbs`、`hbbr`、`apimain`、`conf/config.yaml`、s6 启动脚本全部由本仓库覆盖：

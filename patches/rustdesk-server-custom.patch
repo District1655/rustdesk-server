@@ -74,7 +74,7 @@ index d422c3c..f72b26a 100644
      init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
      let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 9555bed..a71544a 100644
+index 9555bed..cfeb6e8 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -16,7 +16,7 @@ use hbb_common::{
@@ -161,7 +161,7 @@ index 9555bed..a71544a 100644
              });
              return Ok((msg_out, None));
          }
-+        // if secret is not empty check token by jwt
++        // if secret is not empty check token by jwt; fail closed if the secret is missing
 +        if MUST_LOGIN.load(Ordering::SeqCst) {
 +            if ph.token.is_empty() {
 +                let mut msg_out = RendezvousMessage::new();
@@ -170,8 +170,8 @@ index 9555bed..a71544a 100644
 +                    ..Default::default()
 +                });
 +                return Ok((msg_out, None));
-+            } else if !jwt::SECRET.is_empty()
-+                && jwt::verify_token(ph.token.as_str()).is_err()
++            } else if jwt::SECRET.is_empty()
++                || jwt::verify_token(ph.token.as_str()).is_err()
 +            {
 +                let mut msg_out = RendezvousMessage::new();
 +                msg_out.set_punch_hole_response(PunchHoleResponse {
