@@ -5,7 +5,7 @@ FROM rust:1-alpine AS hbbs-builder
 ARG UPSTREAM_SHA
 RUN apk add --no-cache \
     build-base musl-dev pkgconfig git perl linux-headers \
-    sqlite-dev libsodium-dev dbus-dev openssl-dev
+    sqlite-dev libsodium-dev dbus-dev openssl-dev openssl-libs-static
 WORKDIR /src
 RUN test -n "${UPSTREAM_SHA}" \
  && git clone https://github.com/rustdesk/rustdesk-server.git . \
