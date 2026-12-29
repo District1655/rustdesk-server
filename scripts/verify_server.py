@@ -77,6 +77,13 @@ def check_source(source: pathlib.Path, patch: pathlib.Path):
                 "rendezvous_server.rs 校验登录状态")
     ok &= check("Token error, please log out and log back in!" in rds,
                 "rendezvous_server.rs 校验 JWT 错误提示")
+
+    # Secure TCP / KeyExchange（官方 PR #744）：已登录的 RustDesk 1.5 客户端需要
+    ok &= check("tcp::{Encrypt, FramedStream}" in rds, "rendezvous_server.rs 引入 Encrypt（安全 TCP 握手）")
+    ok &= check("msg_out.set_key_exchange(KeyExchange {" in rds, "hbbs 主动发送 KeyExchange 签名公钥")
+    ok &= check("Encrypt::decode(&ex.keys[1], &ex.keys[0], &our_sk)" in rds, "hbbs 处理客户端 KeyExchange 应答")
+    ok &= check("Encrypt::new(session_key)" in rds, "hbbs 启用会话加密")
+    ok &= check("let bytes = match enc.as_mut()" in rds, "hbbs 发送路径按会话密钥加密")
     ok &= check("jsonwebtoken" in cargo, "Cargo.toml 包含 jsonwebtoken 依赖")
     ok &= check('name = "hbbr"' in cargo, "Cargo.toml 包含 hbbr 构建目标")
     ok &= check(patch.exists() and patch.stat().st_size > 0, "补丁文件存在且非空")

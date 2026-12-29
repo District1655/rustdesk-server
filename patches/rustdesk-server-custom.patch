@@ -1,4 +1,4 @@
-﻿diff --git a/src/jwt.rs b/src/jwt.rs
+diff --git a/src/jwt.rs b/src/jwt.rs
 new file mode 100644
 index 0000000..f1f8fd0
 --- /dev/null
@@ -74,18 +74,41 @@ index d422c3c..f72b26a 100644
      init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
      let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 9555bed..515e319 100644
+index 9555bed..a71544a 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
-@@ -30,6 +30,7 @@ use hbb_common::{
+@@ -16,7 +16,7 @@ use hbb_common::{
+         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
+         *,
+     },
+-    tcp::FramedStream,
++    tcp::{Encrypt, FramedStream},
+     timeout,
+     tokio::{
+         self,
+@@ -30,8 +30,9 @@ use hbb_common::{
      udp::FramedSocket,
      AddrMangle, ResultType,
  };
 +use crate::jwt;
  use ipnetwork::Ipv4Network;
- use sodiumoxide::crypto::sign;
+-use sodiumoxide::crypto::sign;
++use sodiumoxide::crypto::{box_, sign};
  use std::{
-@@ -60,6 +61,7 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
+     collections::{HashMap, VecDeque},
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+@@ -51,7 +52,9 @@ const REG_TIMEOUT: i64 = 30_000;
+ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+ enum Sink {
+-    TcpStream(TcpStreamSink),
++    // The cipher, once the client completed the secure TCP key exchange, travels with the
++    // sink because replies are sent from wherever the sink is parked (tcp_punch).
++    TcpStream(TcpStreamSink, Option<Encrypt>),
+     Ws(WsSink),
+ }
+ type Sender = mpsc::UnboundedSender<Data>;
+@@ -60,6 +63,7 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
  type RelayServers = Vec<String>;
  const CHECK_RELAY_TIMEOUT: u64 = 3_000;
  static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
@@ -93,7 +116,7 @@ index 9555bed..515e319 100644
  const MAX_RELAY_UUID_LEN: usize = 128;
  
  // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
-@@ -251,6 +253,24 @@ impl RendezvousServer {
+@@ -251,6 +255,24 @@ impl RendezvousServer {
                  "N"
              }
          );
@@ -118,7 +141,7 @@ index 9555bed..515e319 100644
          if test_addr.to_lowercase() != "no" {
              let test_addr = if test_addr.is_empty() {
                  listener.local_addr()?
-@@ -738,6 +758,7 @@ impl RendezvousServer {
+@@ -738,6 +760,7 @@ impl RendezvousServer {
          let mut msg_out = RendezvousMessage::new();
          let mut p = PunchHoleResponse {
              socket_addr: AddrMangle::encode(addr).into(),
@@ -126,7 +149,7 @@ index 9555bed..515e319 100644
              pk: self.get_pk(&phs.version, phs.id).await,
              relay_server: phs.relay_server.clone(),
              ..Default::default()
-@@ -772,6 +793,7 @@ impl RendezvousServer {
+@@ -772,6 +795,7 @@ impl RendezvousServer {
          let mut msg_out = RendezvousMessage::new();
          let mut p = PunchHoleResponse {
              socket_addr: la.local_addr.clone(),
@@ -134,7 +157,7 @@ index 9555bed..515e319 100644
              pk: self.get_pk(&la.version, la.id).await,
              relay_server: la.relay_server,
              ..Default::default()
-@@ -804,6 +826,26 @@ impl RendezvousServer {
+@@ -804,6 +828,26 @@ impl RendezvousServer {
              });
              return Ok((msg_out, None));
          }
@@ -161,7 +184,7 @@ index 9555bed..515e319 100644
          let id = ph.id;
          // punch hole request from A, relay to B,
          // check if in same intranet first,
-@@ -862,6 +904,7 @@ impl RendezvousServer {
+@@ -862,6 +906,7 @@ impl RendezvousServer {
                  msg_out.set_fetch_local_addr(FetchLocalAddr {
                      socket_addr,
                      relay_server,
@@ -169,7 +192,7 @@ index 9555bed..515e319 100644
                      ..Default::default()
                  });
              } else {
-@@ -875,6 +918,7 @@ impl RendezvousServer {
+@@ -875,6 +920,7 @@ impl RendezvousServer {
                      socket_addr,
                      nat_type: ph.nat_type,
                      relay_server,
@@ -177,3 +200,77 @@ index 9555bed..515e319 100644
                      ..Default::default()
                  });
              }
+@@ -931,7 +977,11 @@ impl RendezvousServer {
+         if let Some(sink) = sink.as_mut() {
+             if let Ok(bytes) = msg.write_to_bytes() {
+                 match sink {
+-                    Sink::TcpStream(s) => {
++                    Sink::TcpStream(s, enc) => {
++                        let bytes = match enc.as_mut() {
++                            Some(enc) => enc.enc(&bytes),
++                            None => bytes,
++                        };
+                         allow_err!(s.send(Bytes::from(bytes)).await);
+                     }
+                     Sink::Ws(ws) => {
+@@ -1294,8 +1344,58 @@ impl RendezvousServer {
+             let mut framed = Framed::new(stream, BytesCodec::new());
+             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+             let (a, mut b) = framed.split();
+-            sink = Some(Sink::TcpStream(a));
+-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
++            sink = Some(Sink::TcpStream(a, None));
++            // Secure TCP, key exchange version 0: offer an ephemeral key signed with the server
++            // key. Clients that require it (RustDesk 1.5 when logged in) answer with the sealed
++            // session key; others skip this message and talk in the clear as before.
++            let mut kx_sk = None;
++            let mut rx_enc: Option<Encrypt> = None;
++            if !key.is_empty() {
++                if let Some(sk) = self.inner.sk.as_ref() {
++                    let (our_pk, our_sk) = box_::gen_keypair();
++                    let mut msg_out = RendezvousMessage::new();
++                    msg_out.set_key_exchange(KeyExchange {
++                        keys: vec![Bytes::from(sign::sign(&our_pk.0, sk))],
++                        ..Default::default()
++                    });
++                    Self::send_to_sink(&mut sink, msg_out).await;
++                    kx_sk = Some(our_sk);
++                }
++            }
++            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
++                if let Some(enc) = rx_enc.as_mut() {
++                    if let Err(err) = enc.dec(&mut bytes) {
++                        log::error!("Tcp connection from {:?}: {}", addr, err);
++                        break;
++                    }
++                } else if let Some(our_sk) = kx_sk.take() {
++                    // Only the first message may complete the exchange.
++                    if let Ok(RendezvousMessage {
++                        union: Some(rendezvous_message::Union::KeyExchange(ex)),
++                        ..
++                    }) = RendezvousMessage::parse_from_bytes(&bytes)
++                    {
++                        if ex.keys.len() != 2 {
++                            log::error!("Tcp connection from {:?}: invalid key exchange", addr);
++                            break;
++                        }
++                        match Encrypt::decode(&ex.keys[1], &ex.keys[0], &our_sk) {
++                            Ok(session_key) => {
++                                let enc = Encrypt::new(session_key);
++                                if let Some(Sink::TcpStream(_, tx_enc)) = sink.as_mut() {
++                                    *tx_enc = Some(enc.clone());
++                                }
++                                rx_enc = Some(enc);
++                                log::debug!("Tcp connection from {:?} secured", addr);
++                                continue;
++                            }
++                            Err(err) => {
++                                log::error!("Tcp connection from {:?}: {}", addr, err);
++                                break;
++                            }
++                        }
++                    }
++                }
+                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                     break;
+                 }
