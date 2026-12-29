@@ -1,6 +1,6 @@
 .git
 .github
-api-src
+api-src/.git
 target
 README.md
 docker-compose.example.yml

@@ -15,6 +15,7 @@ on:
 permissions:
   contents: write
   packages: write
+  issues: write
 
 concurrency:
   group: build-server-${{ github.ref }}
