@@ -45,7 +45,7 @@ services:
 2. 有新提交时，在临时目录自动 `git apply` 我们的补丁，并用 `scripts/verify_server.py` 校验所有定制点（IPv6 4 处转发、`src/jwt.rs`、`--must-login`、JWT 校验、配置与启动脚本）。
 3. 执行一次 Docker 构建 + 冒烟测试（`hbbs --help` 含 `--must-login`、`hbbr --help`、配置与二进制可执行检查）。
 4. 全部通过：更新 `UPSTREAM_SHA` 提交并推送 master，创建 `vYYYYMMDD-<短SHA>` 标签，触发 `build.yml` 构建推送 `latest` 并创建 Release。
-5. 任意一步失败（通常是上游改了 `rendezvous_server.rs` 导致补丁打不上，或新代码构建失败）：**不修改仓库、不更新镜像**，自动创建 GitHub Issue；同时如果配置了邮件 secrets 会发送邮件提醒，需手动适配。
+5. 任意一步失败（通常是上游改了 `rendezvous_server.rs` 导致补丁打不上，或新代码构建失败）：**不修改仓库、不更新镜像**，自动创建 GitHub Issue 并指派给仓库所有者（GitHub 会按账号通知设置发邮件）；同时如果配置了 SMTP secrets 会额外发送邮件提醒，需手动适配。
 
 ### 邮件通知配置（可选）
 

@@ -149,4 +149,4 @@ jobs:
           script: |
             const title = `上游自动同步失败，需手动适配 (${new Date().toISOString().slice(0,10)})`;
             const body = `每周同步 rustdesk/rustdesk-server 时失败，本次未更新 UPSTREAM_SHA 与镜像。\n\n- 工作流: ${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}\n- 上游版本: ${process.env.UPSTREAM_VER || '未知'}\n- 上游 SHA: ${process.env.UPSTREAM_NEW_SHA || '未知'}\n\n排查方向：上游改动导致补丁无法应用、校验不通过或 Docker 构建/冒烟失败。更新 \`patches/rustdesk-server-custom.patch\` 和 \`UPSTREAM_SHA\` 后 push 即可。`;
-            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body });
+            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body, assignees: [context.repo.owner] });

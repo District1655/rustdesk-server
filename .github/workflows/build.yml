@@ -155,4 +155,4 @@ jobs:
           script: |
             const title = `镜像构建失败，需要手动处理 (${new Date().toISOString().slice(0,10)})`;
             const body = `工作流运行失败：${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}\n\n- 触发引用: \`${process.env.GITHUB_REF}\`\n- 上游 SHA: \`${process.env.UPSTREAM_SHA || '未解析'}\`\n\n请查看日志；修复后重新运行 \`Build and release server image\` 或 push 新提交。`;
-            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body });
+            await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body, assignees: [context.repo.owner] });
