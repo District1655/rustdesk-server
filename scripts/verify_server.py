@@ -64,6 +64,15 @@ def check_source(source: pathlib.Path, patch: pathlib.Path):
     ok &= check(rds.count("socket_addr_v6: la.socket_addr_v6.clone()") == 1, "handle_local_addr 转发 IPv6 地址")
     ok &= check(rds.count("socket_addr_v6: ph.socket_addr_v6.clone()") == 2, "handle_punch_hole_request 两处转发 IPv6 地址")
 
+    # UDP NAT 测试：客户端通过 UDP 发 TestNatRequest，服务端必须在 handle_udp 回包
+    udp_start = rds.find("async fn handle_udp(")
+    udp_end = rds.find("async fn handle_tcp(", udp_start + 1) if udp_start >= 0 else -1
+    udp_section = rds[udp_start:udp_end] if udp_start >= 0 and udp_end > udp_start else ""
+    ok &= check("TestNatRequest(tar)" in udp_section
+                and "set_test_nat_response(res)" in udp_section
+                and "socket.send(&msg_out, addr).await?;" in udp_section,
+                "handle_udp 响应 UDP TestNatRequest（IPv4/IPv6 UDP NAT 测试回包）")
+
     # MUST_LOGIN / JWT
     ok &= check(jwt.exists(), "存在 src/jwt.rs")
     if jwt.exists():

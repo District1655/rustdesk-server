@@ -74,7 +74,7 @@ index d422c3c..f72b26a 100644
      init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
      let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 9555bed..cfeb6e8 100644
+index 9555bed..d7bbccc 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -16,7 +16,7 @@ use hbb_common::{
@@ -141,7 +141,31 @@ index 9555bed..cfeb6e8 100644
          if test_addr.to_lowercase() != "no" {
              let test_addr = if test_addr.is_empty() {
                  listener.local_addr()?
-@@ -738,6 +760,7 @@ impl RendezvousServer {
+@@ -537,6 +559,23 @@ impl RendezvousServer {
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
+                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
+                 }
++                Some(rendezvous_message::Union::TestNatRequest(tar)) => {
++                    // Client UDP NAT test (test_udp_uat) sends TestNatRequest over UDP and needs
++                    // the observed source port back to advertise a working UDP punch port.
++                    let mut msg_out = RendezvousMessage::new();
++                    let mut res = TestNatResponse {
++                        port: addr.port() as _,
++                        ..Default::default()
++                    };
++                    if self.inner.serial > tar.serial {
++                        let mut cu = ConfigUpdate::new();
++                        cu.serial = self.inner.serial;
++                        cu.rendezvous_servers = (*self.rendezvous_servers).clone();
++                        res.cu = MessageField::from_option(Some(cu));
++                    }
++                    msg_out.set_test_nat_response(res);
++                    socket.send(&msg_out, addr).await?;
++                }
+                 Some(rendezvous_message::Union::ConfigureUpdate(mut cu)) => {
+                     if try_into_v4(addr).ip().is_loopback() && cu.serial > self.inner.serial {
+                         let mut inner: Inner = (*self.inner).clone();
+@@ -738,6 +777,7 @@ impl RendezvousServer {
          let mut msg_out = RendezvousMessage::new();
          let mut p = PunchHoleResponse {
              socket_addr: AddrMangle::encode(addr).into(),
@@ -149,7 +173,7 @@ index 9555bed..cfeb6e8 100644
              pk: self.get_pk(&phs.version, phs.id).await,
              relay_server: phs.relay_server.clone(),
              ..Default::default()
-@@ -772,6 +795,7 @@ impl RendezvousServer {
+@@ -772,6 +812,7 @@ impl RendezvousServer {
          let mut msg_out = RendezvousMessage::new();
          let mut p = PunchHoleResponse {
              socket_addr: la.local_addr.clone(),
@@ -157,7 +181,7 @@ index 9555bed..cfeb6e8 100644
              pk: self.get_pk(&la.version, la.id).await,
              relay_server: la.relay_server,
              ..Default::default()
-@@ -804,6 +828,26 @@ impl RendezvousServer {
+@@ -804,6 +845,26 @@ impl RendezvousServer {
              });
              return Ok((msg_out, None));
          }
@@ -184,7 +208,7 @@ index 9555bed..cfeb6e8 100644
          let id = ph.id;
          // punch hole request from A, relay to B,
          // check if in same intranet first,
-@@ -862,6 +906,7 @@ impl RendezvousServer {
+@@ -862,6 +923,7 @@ impl RendezvousServer {
                  msg_out.set_fetch_local_addr(FetchLocalAddr {
                      socket_addr,
                      relay_server,
@@ -192,7 +216,7 @@ index 9555bed..cfeb6e8 100644
                      ..Default::default()
                  });
              } else {
-@@ -875,6 +920,7 @@ impl RendezvousServer {
+@@ -875,6 +937,7 @@ impl RendezvousServer {
                      socket_addr,
                      nat_type: ph.nat_type,
                      relay_server,
@@ -200,7 +224,7 @@ index 9555bed..cfeb6e8 100644
                      ..Default::default()
                  });
              }
-@@ -931,7 +977,11 @@ impl RendezvousServer {
+@@ -931,7 +994,11 @@ impl RendezvousServer {
          if let Some(sink) = sink.as_mut() {
              if let Ok(bytes) = msg.write_to_bytes() {
                  match sink {
@@ -213,7 +237,7 @@ index 9555bed..cfeb6e8 100644
                          allow_err!(s.send(Bytes::from(bytes)).await);
                      }
                      Sink::Ws(ws) => {
-@@ -1294,8 +1344,58 @@ impl RendezvousServer {
+@@ -1294,8 +1361,58 @@ impl RendezvousServer {
              let mut framed = Framed::new(stream, BytesCodec::new());
              framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
              let (a, mut b) = framed.split();
